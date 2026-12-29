@@ -88,6 +88,26 @@ class ChangeDetectionTests(unittest.TestCase):
 
         self.assertEqual(boundaries, [3, 10])
 
+    def test_duplicate_model_keeps_best_rank(self):
+        previous = board([("Dup Model", 8), ("Dup Model", 25)])
+        current = board([("Dup Model", 9), ("Dup Model", 30)])
+
+        events = arena_monitor.detect_board_changes("webdev", previous, current)
+
+        self.assertEqual(events, [])
+
+    def test_alias_prevents_false_leader_change(self):
+        previous = board([("Old Leader", 1), ("Runner Up", 2)])
+        current = board([("New Leader", 1), ("Runner Up", 2)])
+        aliases = {
+            arena_monitor.normalize_name("Old Leader"): arena_monitor.normalize_name("leader"),
+            arena_monitor.normalize_name("New Leader"): arena_monitor.normalize_name("leader"),
+        }
+
+        events = arena_monitor.detect_board_changes("text", previous, current, aliases)
+
+        self.assertEqual(events, [])
+
 
 class FeishuTests(unittest.TestCase):
     def test_card_contains_change_and_source_link(self):
@@ -142,6 +162,50 @@ class FeishuTests(unittest.TestCase):
                 {"elements": []},
                 post=fake_post,
             )
+
+    def test_card_truncates_within_size_budget_and_prioritizes_top_events(self):
+        events = [
+            arena_monitor.ChangeEvent(
+                board="text",
+                kind="added",
+                model=f"low-rank-model-{i:03d}",
+                new_rank=200 + i,
+            )
+            for i in range(120)
+        ]
+        events.append(
+            arena_monitor.ChangeEvent(
+                board="text",
+                kind="leader_changed",
+                old_leaders=("Old #1",),
+                new_leaders=("New #1",),
+            )
+        )
+        events.append(
+            arena_monitor.ChangeEvent(
+                board="agent",
+                kind="entered_top",
+                model="Agent Star",
+                old_rank=5,
+                new_rank=2,
+                boundary=3,
+            )
+        )
+        snapshot = {
+            "fetched_at": "2026-12-29T01:00:00Z",
+            "boards": {
+                "text": {"publish_date": "2026-12-24"},
+                "agent": {"publish_date": "2026-12-23"},
+            },
+        }
+
+        card = arena_monitor.build_feishu_card(events, snapshot, max_card_bytes=4000)
+        serialized = str(card)
+
+        self.assertLessEqual(arena_monitor._feishu_card_bytes(card), 4000)
+        self.assertIn("New #1", serialized)
+        self.assertIn("Agent Star", serialized)
+        self.assertIn("完整简报", serialized)
 
 
 if __name__ == "__main__":

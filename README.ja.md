@@ -28,7 +28,9 @@ Arena が公式に明示しない限り、自動的に「提供終了」とは�
 
 ## ローカル実行
 
-このプロジェクトは Python 標準ライブラリのみを使用し、依存関係はありません。
+このプロジェクトは既定で Python 標準ライブラリのみを使用し、依存関係は不要です
+（任意で `pyarrow` を入れると Hugging Face 公式 Parquet ファイルを直接読み込み、
+より高速かつ安定して取得できます）。
 
 ```bash
 python3 src/arena_monitor.py check

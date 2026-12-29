@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import io
 import json
+import math
 import os
 import smtplib
 import ssl
@@ -21,7 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -30,7 +32,12 @@ from typing import Any, Callable, Iterable
 
 DATASET = "lmarena-ai/leaderboard-dataset"
 DATASET_API = "https://datasets-server.huggingface.co/filter"
+DATASET_PARQUET_BASE = f"https://huggingface.co/datasets/{DATASET}/resolve/main"
+DATASET_TREE_API = f"https://huggingface.co/api/datasets/{DATASET}/tree/main"
 DATASET_PAGE = "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset"
+
+# 保守控制在 24 KB（按 ASCII 转义后的 JSON 字节数），同时兼容飞书自定义机器人 20-30 KB 与 100 KB 卡片限制。
+FEISHU_MAX_CARD_BYTES = 24_000
 
 BOARDS: dict[str, dict[str, str]] = {
     "text": {
@@ -110,47 +117,147 @@ def model_key(name: str, aliases: dict[str, str]) -> str:
     return aliases.get(normalized, normalized)
 
 
-def request_json(url: str, retries: int = 3) -> dict[str, Any]:
+def request_bytes(
+    url: str,
+    *,
+    accept: str = "*/*",
+    retries: int = 4,
+    timeout: int = 60,
+) -> bytes:
     request = urllib.request.Request(
         url,
         headers={
-            "Accept": "application/json",
+            "Accept": accept,
             "User-Agent": "arena-monitor-v1/1.0",
         },
     )
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return json.load(response)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code != 429 and exc.code < 500:
+                raise
+            if attempt + 1 < retries:
+                time.sleep(2**attempt)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
             if attempt + 1 < retries:
                 time.sleep(2**attempt)
     raise RuntimeError(f"请求 Arena 官方数据失败：{last_error}") from last_error
 
 
-def post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "arena-monitor-v1/1.0",
-        },
-        method="POST",
-    )
+def request_json(url: str, retries: int = 4) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(f"飞书推送请求失败：{type(exc).__name__}") from exc
+        raw = request_bytes(url, accept="application/json", retries=retries)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"请求 Arena 官方数据失败：{exc}") from exc
+    return json.loads(raw.decode("utf-8"))
 
 
-def fetch_board(
+def post_json(url: str, payload: dict[str, Any], retries: int = 3) -> dict[str, Any]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_error: Exception | None = None
+    for attempt in range(retries):
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "arena-monitor-v1/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code != 429 and exc.code < 500:
+                raise RuntimeError(f"飞书推送请求失败：HTTP {exc.code}") from exc
+            if attempt + 1 < retries:
+                time.sleep(2**attempt)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt + 1 < retries:
+                time.sleep(2**attempt)
+    if isinstance(last_error, urllib.error.HTTPError):
+        raise RuntimeError(f"飞书推送请求失败：HTTP {last_error.code}") from last_error
+    raise RuntimeError(f"飞书推送请求失败：{type(last_error).__name__}") from last_error
+
+
+def _clean_parquet_value(value: Any) -> Any:
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return None
+    return value
+
+
+def _build_board_payload(
+    definition: dict[str, str],
+    entries: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not entries:
+        raise RuntimeError(f"{definition['label']} 没有返回 overall 数据")
+
+    entries.sort(key=lambda item: (int(item["rank"]), str(item["model_name"]).casefold()))
+    publish_dates = sorted(
+        {str(item["leaderboard_publish_date"]) for item in entries if item.get("leaderboard_publish_date")}
+    )
+    return {
+        "label": definition["label"],
+        "subset": definition["subset"],
+        "url": definition["url"],
+        "category": "overall",
+        "publish_date": publish_dates[-1] if publish_dates else None,
+        "entries": entries,
+    }
+
+
+def _parquet_shard_urls(subset: str) -> list[str]:
+    tree = request_json(f"{DATASET_TREE_API}/{urllib.parse.quote(subset, safe='')}")
+    paths = sorted(
+        str(item["path"])
+        for item in tree
+        if isinstance(item, dict)
+        and str(item.get("path", "")).startswith(f"{subset}/latest-")
+        and str(item.get("path", "")).endswith(".parquet")
+    )
+    return [f"{DATASET_PARQUET_BASE}/{urllib.parse.quote(path, safe='/')}" for path in paths]
+
+
+def fetch_board_parquet(
     board_slug: str,
-    request: Callable[[str], dict[str, Any]] = request_json,
+    fetch_bytes: Callable[[str], bytes] = request_bytes,
+) -> dict[str, Any]:
+    import pyarrow.parquet as pq
+
+    definition = BOARDS[board_slug]
+    subset = definition["subset"]
+    default_url = f"{DATASET_PARQUET_BASE}/{subset}/latest-00000-of-00001.parquet"
+    try:
+        blobs = [fetch_bytes(default_url)]
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise RuntimeError(f"拉取 {definition['label']} Parquet 失败：HTTP {exc.code}") from exc
+        urls = _parquet_shard_urls(subset)
+        if not urls:
+            raise RuntimeError(f"未找到 {definition['label']} 的 latest Parquet 文件") from exc
+        blobs = [fetch_bytes(url) for url in urls]
+
+    entries: list[dict[str, Any]] = []
+    for raw in blobs:
+        table = pq.read_table(io.BytesIO(raw), filters=[("category", "=", "overall")])
+        for row in table.to_pylist():
+            entries.append({key: _clean_parquet_value(val) for key, val in row.items()})
+    return _build_board_payload(definition, entries)
+
+
+def _fetch_board_filter(
+    board_slug: str,
+    request: Callable[[str], dict[str, Any]],
 ) -> dict[str, Any]:
     definition = BOARDS[board_slug]
     offset = 0
@@ -169,7 +276,10 @@ def fetch_board(
                 "length": page_size,
             }
         )
-        payload = request(f"{DATASET_API}?{query}")
+        try:
+            payload = request(f"{DATASET_API}?{query}")
+        except RuntimeError as exc:
+            raise RuntimeError(f"拉取 {definition['label']} 榜单失败：{exc}") from exc
         page = [item["row"] for item in payload.get("rows", [])]
         entries.extend(page)
         total = int(payload.get("num_rows_total", len(entries)))
@@ -177,21 +287,34 @@ def fetch_board(
         if not page or offset >= total:
             break
 
-    if not entries:
-        raise RuntimeError(f"{definition['label']} 没有返回 overall 数据")
+    return _build_board_payload(definition, entries)
 
-    entries.sort(key=lambda item: (int(item["rank"]), str(item["model_name"]).casefold()))
-    publish_dates = sorted(
-        {str(item["leaderboard_publish_date"]) for item in entries if item.get("leaderboard_publish_date")}
-    )
-    return {
-        "label": definition["label"],
-        "subset": definition["subset"],
-        "url": definition["url"],
-        "category": "overall",
-        "publish_date": publish_dates[-1] if publish_dates else None,
-        "entries": entries,
-    }
+
+def _has_pyarrow() -> bool:
+    try:
+        import pyarrow.parquet  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def fetch_board(
+    board_slug: str,
+    request: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if request is not None:
+        return _fetch_board_filter(board_slug, request)
+
+    if _has_pyarrow():
+        try:
+            return fetch_board_parquet(board_slug)
+        except Exception as exc:
+            print(
+                f"警告：{BOARDS[board_slug]['label']} Parquet 读取失败（{exc}），回退到 filter API。",
+                file=sys.stderr,
+            )
+
+    return _fetch_board_filter(board_slug, request_json)
 
 
 def fetch_all_boards() -> dict[str, dict[str, Any]]:
@@ -249,7 +372,13 @@ def indexed_entries(
     board: dict[str, Any],
     aliases: dict[str, str],
 ) -> dict[str, dict[str, Any]]:
-    return {model_key(str(entry["model_name"]), aliases): entry for entry in board["entries"]}
+    indexed: dict[str, dict[str, Any]] = {}
+    for entry in board["entries"]:
+        key = model_key(str(entry["model_name"]), aliases)
+        existing = indexed.get(key)
+        if existing is None or int(entry["rank"]) < int(existing["rank"]):
+            indexed[key] = entry
+    return indexed
 
 
 def names_at_rank(entries: Iterable[dict[str, Any]], rank: int) -> tuple[str, ...]:
@@ -269,8 +398,11 @@ def detect_board_changes(
     new_keys = set(new_by_key)
     events: list[ChangeEvent] = []
 
-    for key in sorted(new_keys - old_keys):
-        entry = new_by_key[key]
+    added_entries = sorted(
+        (new_by_key[key] for key in new_keys - old_keys),
+        key=lambda item: (int(item["rank"]), str(item["model_name"]).casefold()),
+    )
+    for entry in added_entries:
         events.append(
             ChangeEvent(
                 board=board_slug,
@@ -280,8 +412,11 @@ def detect_board_changes(
             )
         )
 
-    for key in sorted(old_keys - new_keys):
-        entry = old_by_key[key]
+    removed_entries = sorted(
+        (old_by_key[key] for key in old_keys - new_keys),
+        key=lambda item: (int(item["rank"]), str(item["model_name"]).casefold()),
+    )
+    for entry in removed_entries:
         events.append(
             ChangeEvent(
                 board=board_slug,
@@ -291,15 +426,15 @@ def detect_board_changes(
             )
         )
 
-    old_leaders = names_at_rank(old_by_key.values(), 1)
-    new_leaders = names_at_rank(new_by_key.values(), 1)
-    if old_leaders != new_leaders:
+    old_leader_keys = tuple(sorted(key for key, entry in old_by_key.items() if int(entry["rank"]) == 1))
+    new_leader_keys = tuple(sorted(key for key, entry in new_by_key.items() if int(entry["rank"]) == 1))
+    if old_leader_keys != new_leader_keys:
         events.append(
             ChangeEvent(
                 board=board_slug,
                 kind="leader_changed",
-                old_leaders=old_leaders,
-                new_leaders=new_leaders,
+                old_leaders=names_at_rank(old_by_key.values(), 1),
+                new_leaders=names_at_rank(new_by_key.values(), 1),
             )
         )
 
@@ -487,30 +622,53 @@ def markdown_to_email_html(
     )
 
 
-def build_feishu_card(
-    events: list[ChangeEvent],
+def event_priority(event: ChangeEvent) -> tuple[int, int, str]:
+    name = (event.model or "").casefold()
+    if event.kind == "leader_changed":
+        return (0, 0, name)
+    if event.kind in ("entered_top", "left_top"):
+        tier = 1 if event.boundary == 3 else 2
+        rank = event.new_rank if event.kind == "entered_top" else event.old_rank
+        return (tier, rank or 0, name)
+    if event.kind == "added":
+        return (3, event.new_rank or 0, name)
+    return (4, event.old_rank or 0, name)
+
+
+def _feishu_card_bytes(card: dict[str, Any]) -> int:
+    # 飞书服务端会对非 ASCII 字符进行转义统计，按 ensure_ascii=True 估算最稳妥。
+    return len(json.dumps(card, ensure_ascii=True).encode("utf-8"))
+
+
+def _render_feishu_card(
+    events_by_board: dict[str, list[ChangeEvent]],
+    omitted_by_board: dict[str, int],
+    total_events: int,
     current_snapshot: dict[str, Any],
 ) -> dict[str, Any]:
-    changed_boards = {event.board for event in events}
+    active_boards = [slug for slug in BOARDS if events_by_board.get(slug) or omitted_by_board.get(slug)]
     elements: list[dict[str, Any]] = [
         {
             "tag": "div",
             "text": {
                 "tag": "lark_md",
                 "content": (
-                    f"**{len(changed_boards)} 类榜单 · {len(events)} 项重要变化**\n"
+                    f"**{len(active_boards)} 类榜单 · {total_events} 项重要变化**\n"
                     f"检查时间：{current_snapshot['fetched_at']}"
                 ),
             },
         }
     ]
 
-    for slug, definition in BOARDS.items():
-        board_events = [event for event in events if event.board == slug]
-        if not board_events:
-            continue
+    for slug in active_boards:
+        definition = BOARDS[slug]
+        board_events = events_by_board.get(slug, [])
+        omitted = omitted_by_board.get(slug, 0)
         publish_date = current_snapshot["boards"][slug].get("publish_date") or "未知"
-        details = "\n".join(f"- {event_text(event)}" for event in board_events)
+        lines = [f"- {event_text(event)}" for event in board_events]
+        if omitted:
+            lines.append(f"- ……其余 {omitted} 项变化请查看仓库 reports/ 完整简报")
+        details = "\n".join(lines)
         elements.extend(
             [
                 {"tag": "hr"},
@@ -557,6 +715,53 @@ def build_feishu_card(
         },
         "elements": elements,
     }
+
+
+def build_feishu_card(
+    events: list[ChangeEvent],
+    current_snapshot: dict[str, Any],
+    max_card_bytes: int = FEISHU_MAX_CARD_BYTES,
+) -> dict[str, Any]:
+    sorted_by_board: dict[str, list[ChangeEvent]] = {}
+    for slug in BOARDS:
+        board_events = [event for event in events if event.board == slug]
+        if board_events:
+            sorted_by_board[slug] = sorted(board_events, key=event_priority)
+
+    full_card = _render_feishu_card(sorted_by_board, {}, len(events), current_snapshot)
+    if _feishu_card_bytes(full_card) <= max_card_bytes:
+        return full_card
+
+    # 体积超限时按榜单轮询装入最高优先级事件，确保每个变动榜单都能展示核心变化且不超限。
+    selected: dict[str, list[ChangeEvent]] = {slug: [] for slug in sorted_by_board}
+    omitted: dict[str, int] = {slug: len(board_events) for slug, board_events in sorted_by_board.items()}
+    best_card = _render_feishu_card(selected, omitted, len(events), current_snapshot)
+    exhausted: set[str] = set()
+
+    index = 0
+    while len(exhausted) < len(sorted_by_board):
+        added_any = False
+        for slug, board_events in sorted_by_board.items():
+            if slug in exhausted:
+                continue
+            if index >= len(board_events):
+                exhausted.add(slug)
+                continue
+            selected[slug].append(board_events[index])
+            omitted[slug] -= 1
+            candidate = _render_feishu_card(selected, omitted, len(events), current_snapshot)
+            if _feishu_card_bytes(candidate) <= max_card_bytes:
+                best_card = candidate
+                added_any = True
+            else:
+                selected[slug].pop()
+                omitted[slug] += 1
+                exhausted.add(slug)
+        if not added_any:
+            break
+        index += 1
+
+    return best_card
 
 
 def build_feishu_test_card(now: datetime) -> dict[str, Any]:
@@ -657,7 +862,7 @@ def run_check(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     report_dir = Path(args.report_dir)
     aliases = load_aliases(Path(args.aliases) if args.aliases else None)
-    previous = load_json(data_dir / "latest.json")
+    previous = None if args.reset_baseline else load_json(data_dir / "latest.json")
     current = make_snapshot(fetch_all_boards(), now)
 
     if previous and previous.get("content_hash") == current["content_hash"]:
@@ -730,6 +935,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--aliases", default="config/model_aliases.json", help="模型别名 JSON")
     parser.add_argument("--send-email", action="store_true", help="检测到变化时通过 SMTP 发信")
     parser.add_argument("--send-feishu", action="store_true", help="检测到变化时推送飞书卡片")
+    parser.add_argument("--reset-baseline", action="store_true", help="以当前官方数据重建基线，不触发差异通知")
     return parser
 
 

@@ -30,7 +30,9 @@ says only that it disappeared. It is not automatically classified as
 
 ## Local Usage
 
-The project uses only the Python standard library and has no dependencies.
+The project uses only the Python standard library by default and requires no
+dependencies (optionally install `pyarrow` to read official Hugging Face
+Parquet files directly for faster and more reliable fetches).
 
 ```bash
 python3 src/arena_monitor.py check

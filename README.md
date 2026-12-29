@@ -25,7 +25,7 @@ V1 只通知：
 
 ## 本地运行
 
-项目只使用 Python 标准库，不需要安装依赖。
+项目默认只使用 Python 标准库，不需要安装依赖（可选安装 `pyarrow` 直接读取 Hugging Face 官方 Parquet 文件，拉取更快更稳定）。
 
 ```bash
 python3 src/arena_monitor.py check
